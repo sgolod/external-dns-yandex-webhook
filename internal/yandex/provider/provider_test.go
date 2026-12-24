@@ -623,3 +623,23 @@ func TestDeleteErrorContext(t *testing.T) {
 	assert.ErrorContains(t, err, "delete app.example.org. TXT in zone zone-1")
 	assert.NotContains(t, err.Error(), "private-value")
 }
+
+func TestReplacementTTL(t *testing.T) {
+	m := NewMockYandexClient()
+	m.SetZones([]client.Zone{{ID: "zone", Name: "example.org"}})
+	p := NewYandexProvider(endpoint.NewDomainFilter(nil), false, m)
+	err := p.ApplyChanges(t.Context(), &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("new.example.org", "A", 60, "192.0.2.1"),
+			endpoint.NewEndpoint("default.example.org", "A", "192.0.2.2"),
+		},
+		UpdateOld: []*endpoint.Endpoint{endpoint.NewEndpointWithTTL("existing.example.org", "A", 60, "192.0.2.3")},
+		UpdateNew: []*endpoint.Endpoint{endpoint.NewEndpointWithTTL("existing.example.org", "A", 900, "192.0.2.3")},
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []client.UpsertRequest{
+		{DnsZoneID: "zone", Replacements: []client.RecordSet{{Name: "new.example.org.", Type: "A", TTL: 60, Data: []string{"192.0.2.1"}}}},
+		{DnsZoneID: "zone", Replacements: []client.RecordSet{{Name: "default.example.org.", Type: "A", TTL: 300, Data: []string{"192.0.2.2"}}}},
+		{DnsZoneID: "zone", Replacements: []client.RecordSet{{Name: "existing.example.org.", Type: "A", TTL: 900, Data: []string{"192.0.2.3"}}}},
+	}, m.GetUpsertCalls())
+}

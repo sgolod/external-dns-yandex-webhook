@@ -20,10 +20,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/yandex-cloud/go-genproto/yandex/cloud/dns/v1"
 	ycsdk "github.com/yandex-cloud/go-sdk"
 	"github.com/yandex-cloud/go-sdk/iamkey"
+	"github.com/yandex-cloud/go-sdk/operation"
 )
 
 type YandexDNSClient interface {
@@ -123,26 +125,27 @@ func (c *YandexClient) ListZones(ctx context.Context) ([]Zone, error) {
 }
 
 func (c *YandexClient) ListRecordSets(ctx context.Context, zoneID string) ([]RecordSet, error) {
-	req := &dns.ListDnsZoneRecordSetsRequest{
-		DnsZoneId: zoneID,
-	}
+	return listRecordPages(zoneID, func(req *dns.ListDnsZoneRecordSetsRequest) (*dns.ListDnsZoneRecordSetsResponse, error) {
+		return c.sdk.DNS().DnsZone().ListRecordSets(ctx, req)
+	})
+}
 
-	resp, err := c.sdk.DNS().DnsZone().ListRecordSets(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list record sets: %v", err)
-	}
-
-	recordSets := make([]RecordSet, len(resp.RecordSets))
-	for i, recordSet := range resp.RecordSets {
-		recordSets[i] = RecordSet{
-			Name: recordSet.Name,
-			Type: recordSet.Type,
-			TTL:  recordSet.Ttl,
-			Data: recordSet.Data,
+func listRecordPages(zoneID string, fetch func(*dns.ListDnsZoneRecordSetsRequest) (*dns.ListDnsZoneRecordSetsResponse, error)) ([]RecordSet, error) {
+	var records []RecordSet
+	token := ""
+	for {
+		resp, err := fetch(&dns.ListDnsZoneRecordSetsRequest{DnsZoneId: zoneID, PageToken: token})
+		if err != nil {
+			return nil, fmt.Errorf("list record sets in zone %s: %w", zoneID, err)
 		}
+		for _, rs := range resp.RecordSets {
+			records = append(records, RecordSet{Name: rs.Name, Type: rs.Type, TTL: rs.Ttl, Data: rs.Data})
+		}
+		if resp.NextPageToken == "" {
+			return records, nil
+		}
+		token = resp.NextPageToken
 	}
-
-	return recordSets, nil
 }
 
 func (c *YandexClient) UpsertRecordSets(ctx context.Context, req UpsertRequest) error {
@@ -184,10 +187,21 @@ func (c *YandexClient) UpsertRecordSets(ctx context.Context, req UpsertRequest) 
 		Merges:       merges,
 	}
 
-	_, err := c.sdk.DNS().DnsZone().UpsertRecordSets(ctx, upsertReq)
-	if err != nil {
-		return fmt.Errorf("failed to upsert record sets: %v", err)
-	}
+	return runUpsert(ctx, func(ctx context.Context) (*operation.Operation, error) {
+		return c.sdk.WrapOperation(c.sdk.DNS().DnsZone().UpsertRecordSets(ctx, upsertReq))
+	})
+}
 
+// Bound submission and polling together. Wait also reports server-side failures.
+func runUpsert(ctx context.Context, submit func(context.Context) (*operation.Operation, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	op, err := submit(ctx)
+	if err != nil {
+		return fmt.Errorf("submit DNS upsert: %w", err)
+	}
+	if err := op.Wait(ctx); err != nil {
+		return fmt.Errorf("wait for DNS upsert %s: %w", op.Id(), err)
+	}
 	return nil
 }

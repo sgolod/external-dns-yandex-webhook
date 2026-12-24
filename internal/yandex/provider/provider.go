@@ -37,12 +37,12 @@ type yandexProvider struct {
 	client client.YandexDNSClient
 
 	// only consider hosted zones managing domains ending in this suffix
-	domainFilter endpoint.DomainFilter
+	domainFilter *endpoint.DomainFilter
 	dryRun       bool
 }
 
 // NewYandexProvider initializes a new Yandex Cloud DNS based Provider
-func NewYandexProvider(domainFilter endpoint.DomainFilter, dryRun bool, client client.YandexDNSClient) provider.Provider {
+func NewYandexProvider(domainFilter *endpoint.DomainFilter, dryRun bool, client client.YandexDNSClient) provider.Provider {
 	return &yandexProvider{
 		client:       client,
 		domainFilter: domainFilter,
@@ -162,7 +162,7 @@ func (p yandexProvider) ApplyChanges(ctx context.Context, changes *plan.Changes)
 		}
 		if change == nil {
 			ttl := int64(300)
-			if deleting && ep.RecordTTL > 0 {
+			if ep.RecordTTL.IsConfigured() {
 				ttl = int64(ep.RecordTTL)
 			}
 			change = &recordChange{
@@ -230,6 +230,6 @@ func (p yandexProvider) upsertRecordSet(ctx context.Context, change *recordChang
 	if err := p.client.UpsertRecordSets(ctx, req); err != nil {
 		return fmt.Errorf("%s %s %s in zone %s: %w", operation, rs.Name, rs.Type, zoneID, err)
 	}
-	entry.Info("Submitted DNS record change")
+	entry.Info("Applied DNS record change")
 	return nil
 }

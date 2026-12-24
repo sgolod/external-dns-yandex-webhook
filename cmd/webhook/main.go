@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync/atomic"
 
 	log "github.com/sirupsen/logrus"
 
@@ -24,22 +25,18 @@ func main() {
 	}
 
 	startedChan := make(chan struct{})
-	httpApiStarted := false
+	var ready atomic.Bool
 
 	go func() {
 		<-startedChan
 		log.Debugf("Webhook server started on port: :%d", cfg.Server.WebhookPort)
-		httpApiStarted = true
+		ready.Store(true)
 	}()
 
 	log.Infof("Using folder ID: %s", cfg.FolderID)
 
 	m := http.NewServeMux()
-	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if !httpApiStarted {
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	})
+	m.Handle("/healthz", healthHandler(&ready))
 
 	go func() {
 		log.Debugf("Starting health server on port: :%d", cfg.Server.HealthPort)
@@ -65,8 +62,17 @@ func main() {
 
 	epf := endpoint.NewDomainFilter([]string{})
 	provider := provider.NewYandexProvider(epf, false, client)
-	if err != nil {
-		log.Fatalf("NewYandexProvider: %v", err)
+	api.StartHTTPApi(api.ServerOptions{
+		Provider:     provider,
+		StartedChan:  startedChan,
+		ProviderPort: fmt.Sprintf(":%d", cfg.Server.WebhookPort),
+	})
+}
+
+func healthHandler(ready *atomic.Bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 	}
-	api.StartHTTPApi(provider, startedChan, 0, 0, fmt.Sprintf(":%d", cfg.Server.WebhookPort))
 }
