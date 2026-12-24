@@ -14,7 +14,6 @@ builds:
       - CGO_ENABLED=0 # build a static binary without C dependencies
     flags:
       - -v
-      - -a
     ldflags:
       - -X main.version={{ .Version }} -X main.commit={{ .Commit }}
     goos:
@@ -42,7 +41,9 @@ dockers:
     goarch: amd64
     dockerfile: goreleaser.dockerfile
     build_flag_templates:
-      - "--build-arg=BINARY_NAME={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.source=https://github.com/sgolod/{{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
       - "--platform=linux/amd64"
     use: buildx
   - ids:
@@ -53,7 +54,9 @@ dockers:
     goarch: arm64
     dockerfile: goreleaser.dockerfile
     build_flag_templates:
-      - "--build-arg=BINARY_NAME={{ .ProjectName }}"
+      - "--label=org.opencontainers.image.source=https://github.com/sgolod/{{ .ProjectName }}"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
       - "--platform=linux/arm64"
     use: buildx
 
@@ -80,8 +83,8 @@ release:
     name: external-dns-yandex-webhook
   footer: |
     ## Docker Images
-    - ghcr.io/sgolod/external-dns-yandex-webhook:{{ trimprefix .Tag "v" }} (universal, multi-platform)
-    - ghcr.io/sgolod/external-dns-yandex-webhook:{{ trimprefix .Tag "v" }}-amd64
-    - ghcr.io/sgolod/external-dns-yandex-webhook:{{ trimprefix .Tag "v" }}-arm64
+    - ghcr.io/sgolod/external-dns-yandex-webhook:{{ .Version }} (universal, multi-platform)
+    - ghcr.io/sgolod/external-dns-yandex-webhook:{{ .Version }}-amd64
+    - ghcr.io/sgolod/external-dns-yandex-webhook:{{ .Version }}-arm64
   prerelease: auto
   replace_existing_draft: true

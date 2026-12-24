@@ -6,7 +6,7 @@ This projects externalizes the provider for Yandex Cloud DNS and offers a way fo
 ## Installation
 
 This webhook provider is run easiest as sidecar within the `external-dns` pod. This can be achieved using the official
-`external-dns` Helm chart and [its support for the `webhook` provider type]([https://kubernetes-sigs.github.io/external-dns/latest/charts/external-dns/#providers]).
+`external-dns` Helm chart and [its support for the `webhook` provider type](https://kubernetes-sigs.github.io/external-dns/latest/charts/external-dns/#providers).
 
 Setting the `provider.name` to `webhook` allows configuration of the
 `external-dns-yandex-webhook` via a few additional values:
@@ -16,8 +16,8 @@ provider:
   name: webhook
   webhook:
     image:
-      repository: ghcr.io/ismailbaskin/external-dns-yandex-webhook
-      tag: 1.0.0
+      repository: ghcr.io/sgolod/external-dns-yandex-webhook
+      tag: "1.0.1"
     args:
       - --folder-id=YOUR_FOLDER_ID
       - --auth-key-file=/etc/kubernetes/key.json
@@ -72,3 +72,9 @@ extraVolumes:
     secret:
       secretName: yandexconfig
 ```
+
+## Releases
+
+Pushes and manual runs of [GitHub Actions](https://github.com/sgolod/external-dns-yandex-webhook/actions/workflows/go.yml) run lint, build, tests and GoReleaser configuration checks.
+Pushing a version tag such as `v1.0.1` also publishes a GitHub release and a multi-platform image for Linux AMD64 and ARM64.
+Use the image tag without the leading `v`.
