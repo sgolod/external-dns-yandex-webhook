@@ -565,3 +565,61 @@ func TestYandexProvider_ApplyChanges_Errors(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteRecordSets(t *testing.T) {
+	m := NewMockYandexClient()
+	m.SetZones([]client.Zone{{ID: "parent", Name: "example.org."}, {ID: "child", Name: "sub.example.org."}})
+	p := NewYandexProvider(endpoint.NewDomainFilter(nil), false, m)
+	err := p.ApplyChanges(context.Background(), &plan.Changes{Delete: []*endpoint.Endpoint{
+		endpoint.NewEndpointWithTTL("App.sub.example.org", "A", 60, "192.0.2.1", "192.0.2.2"),
+		endpoint.NewEndpointWithTTL("app.sub.example.org.", "A", 60, "192.0.2.2"),
+		endpoint.NewEndpointWithTTL("alias.example.org", "CNAME", 900, "app.sub.example.org."),
+		endpoint.NewEndpoint("owner.example.org", "TXT", `"owner=test"`),
+	}})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []client.UpsertRequest{
+		{DnsZoneID: "child", Deletions: []client.RecordSet{{Name: "app.sub.example.org.", Type: "A", TTL: 60, Data: []string{"192.0.2.1", "192.0.2.2"}}}},
+		{DnsZoneID: "parent", Deletions: []client.RecordSet{{Name: "alias.example.org.", Type: "CNAME", TTL: 900, Data: []string{"app.sub.example.org."}}}},
+		{DnsZoneID: "parent", Deletions: []client.RecordSet{{Name: "owner.example.org.", Type: "TXT", TTL: 300, Data: []string{`"owner=test"`}}}},
+	}, m.GetUpsertCalls())
+}
+
+func TestDeleteGuards(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		ep        *endpoint.Endpoint
+		dryRun    bool
+		wantError string
+	}{
+		{"dry run", endpoint.NewEndpoint("app.example.org", "A", "192.0.2.1"), true, ""},
+		{"missing data", endpoint.NewEndpoint("app.example.org", "A"), false, "missing record data"},
+		{"unmanaged zone", endpoint.NewEndpoint("otherexample.org", "A", "192.0.2.1"), false, "no matching zone"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMockYandexClient()
+			m.SetZones([]client.Zone{{ID: "zone", Name: "example.org"}})
+			p := NewYandexProvider(endpoint.NewDomainFilter(nil), tt.dryRun, m)
+			err := p.ApplyChanges(context.Background(), &plan.Changes{Delete: []*endpoint.Endpoint{tt.ep}})
+			if tt.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantError)
+			}
+			assert.Empty(t, m.GetUpsertCalls())
+		})
+	}
+}
+
+func TestDeleteErrorContext(t *testing.T) {
+	m := NewMockYandexClient()
+	m.SetZones([]client.Zone{{ID: "zone-1", Name: "example.org"}})
+	cause := fmt.Errorf("upsert failed")
+	m.UpsertRecordSetsFunc = func(context.Context, client.UpsertRequest) error { return cause }
+	p := NewYandexProvider(endpoint.NewDomainFilter(nil), false, m)
+	err := p.ApplyChanges(context.Background(), &plan.Changes{Delete: []*endpoint.Endpoint{
+		endpoint.NewEndpoint("app.example.org", "TXT", "private-value"),
+	}})
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "delete app.example.org. TXT in zone zone-1")
+	assert.NotContains(t, err.Error(), "private-value")
+}

@@ -19,6 +19,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -86,7 +87,7 @@ func (p yandexProvider) getHostZoneID(hostname string, managedZones map[string]s
 
 	for zoneName, zoneID := range managedZones {
 		normalizedZoneName := normalizeDNSName(zoneName)
-		if strings.HasSuffix(hostname, normalizedZoneName) {
+		if hostname == normalizedZoneName || strings.HasSuffix(hostname, "."+normalizedZoneName) {
 			if len(zoneName) > longestZoneLength {
 				longestZoneLength = len(zoneName)
 				resultID = zoneID
@@ -136,32 +137,13 @@ func (p yandexProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, erro
 	return endpoints, nil
 }
 
-type recordSet struct {
-	dnsName     string
-	recordType  string
-	zoneID      string
-	recordSetID string
-	names       map[string]bool
+type recordKey struct {
+	name, recordType string
 }
 
-func addEndpoint(ep *endpoint.Endpoint, recordSets map[string]*recordSet, oldEndpoints []*endpoint.Endpoint, delete bool) {
-	key := fmt.Sprintf("%s-%s", ep.DNSName, ep.RecordType)
-	if _, ok := recordSets[key]; !ok {
-		recordSets[key] = &recordSet{
-			dnsName:    ep.DNSName,
-			recordType: ep.RecordType,
-			names:      make(map[string]bool),
-		}
-	}
-
-	rs := recordSets[key]
-
-	if !delete {
-		for _, target := range ep.Targets {
-			rs.names[target] = true
-		}
-	}
-
+type recordChange struct {
+	record   client.RecordSet
+	deleting bool
 }
 
 func (p yandexProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
@@ -170,89 +152,84 @@ func (p yandexProvider) ApplyChanges(ctx context.Context, changes *plan.Changes)
 		return err
 	}
 
-	recordSets := make(map[string]*recordSet)
-
-	for _, ep := range changes.Create {
-		addEndpoint(ep, recordSets, nil, false)
-	}
-
-	oldEndpoints, err := p.Records(ctx)
-	if err != nil {
-		return err
-	}
-
-	for _, ep := range changes.UpdateNew {
-		addEndpoint(ep, recordSets, oldEndpoints, false)
-	}
-
-	for _, ep := range changes.Delete {
-		addEndpoint(ep, recordSets, oldEndpoints, true)
-	}
-
-	for _, rs := range recordSets {
-		err := p.upsertRecordSet(ctx, rs, zones)
-		if err != nil {
-			return err
+	sets := make(map[recordKey]*recordChange)
+	add := func(ep *endpoint.Endpoint, deleting bool) {
+		key := recordKey{normalizeDNSName(ep.DNSName), ep.RecordType}
+		change := sets[key]
+		// A replacement already specifies the entire desired set for this name and type.
+		if change != nil && deleting && !change.deleting {
+			return
+		}
+		if change == nil {
+			ttl := int64(300)
+			if deleting && ep.RecordTTL > 0 {
+				ttl = int64(ep.RecordTTL)
+			}
+			change = &recordChange{
+				record:   client.RecordSet{Name: key.name, Type: key.recordType, TTL: ttl},
+				deleting: deleting,
+			}
+			sets[key] = change
+		}
+		for _, target := range ep.Targets {
+			// NewEndpointWithTTL strips the final dot from absolute CNAME targets.
+			if deleting && ep.RecordType == "CNAME" && target != "" && !strings.HasSuffix(target, ".") {
+				target += "."
+			}
+			if !slices.Contains(change.record.Data, target) {
+				change.record.Data = append(change.record.Data, target)
+			}
 		}
 	}
 
+	for _, ep := range changes.Create {
+		add(ep, false)
+	}
+	for _, ep := range changes.UpdateNew {
+		add(ep, false)
+	}
+	for _, ep := range changes.Delete {
+		add(ep, true)
+	}
+
+	for _, change := range sets {
+		if err := p.upsertRecordSet(ctx, change, zones); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (p yandexProvider) upsertRecordSet(ctx context.Context, rs *recordSet, managedZones map[string]string) error {
-	if len(rs.names) == 0 {
-		if p.dryRun {
-			log.Infof("Would delete record set %s in zone %s", rs.dnsName, rs.zoneID)
-			return nil
-		}
-
-		req := client.UpsertRequest{
-			DnsZoneID: rs.zoneID,
-			Deletions: []client.RecordSet{{
-				Name: normalizeDNSName(rs.dnsName),
-				Type: rs.recordType,
-				TTL:  300,
-			}},
-		}
-
-		return p.client.UpsertRecordSets(ctx, req)
+func (p yandexProvider) upsertRecordSet(ctx context.Context, change *recordChange, zones map[string]string) error {
+	rs := change.record
+	zoneID, err := p.getHostZoneID(rs.Name, zones)
+	if err != nil {
+		return fmt.Errorf("resolve zone for %s %s: %w", rs.Name, rs.Type, err)
 	}
 
-	if rs.zoneID == "" {
-		var err error
-		rs.zoneID, err = p.getHostZoneID(rs.dnsName, managedZones)
-		if err != nil {
-			return err
-		}
+	req := client.UpsertRequest{DnsZoneID: zoneID}
+	operation := "replace"
+	if change.deleting {
+		operation = "delete"
+		req.Deletions = []client.RecordSet{rs}
+	} else {
+		req.Replacements = []client.RecordSet{rs}
+	}
+	if len(rs.Data) == 0 || slices.Contains(rs.Data, "") {
+		return fmt.Errorf("%s %s %s in zone %s: missing record data", operation, rs.Name, rs.Type, zoneID)
 	}
 
-	var records []string
-	for name := range rs.names {
-		records = append(records, name)
-	}
-
+	entry := log.WithFields(log.Fields{
+		"operation": operation, "name": rs.Name, "type": rs.Type,
+		"zone_id": zoneID, "ttl": rs.TTL, "target_count": len(rs.Data),
+	})
 	if p.dryRun {
-		operation := "update"
-		if rs.recordSetID == "" {
-			operation = "create"
-		}
-		log.Infof("Would %s record set %s with type %s in zone %s",
-			operation,
-			rs.dnsName,
-			rs.recordType,
-			rs.zoneID)
+		entry.Info("Would apply DNS record change")
 		return nil
 	}
-
-	req := client.UpsertRequest{
-		DnsZoneID: rs.zoneID,
-		Replacements: []client.RecordSet{{
-			Name: normalizeDNSName(rs.dnsName),
-			Type: rs.recordType,
-			TTL:  300,
-			Data: records,
-		}},
+	if err := p.client.UpsertRecordSets(ctx, req); err != nil {
+		return fmt.Errorf("%s %s %s in zone %s: %w", operation, rs.Name, rs.Type, zoneID, err)
 	}
-
-	return p.client.UpsertRecordSets(ctx, req)
+	entry.Info("Submitted DNS record change")
+	return nil
 }
